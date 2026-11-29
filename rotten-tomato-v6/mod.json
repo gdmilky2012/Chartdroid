@@ -1,0 +1,237 @@
+{
+	"geode": "6.0.0",
+	"gd": {
+		"win": "2.2091",
+		"android": "2.2091",
+		"mac": "2.2091",
+		"ios": "2.2091"
+	},
+	"id": "dominokiddo.rottentomatoes-mobile",
+	"name": "Rotten Tomatoes (Mobile)",
+	"version": "v1.0.0",
+	"developer": "dominodev",
+	"description": "Throw tomatoes at things you dont like. Mobile version with an on-screen tomato button (based on Rotten Tomatoes by dominodev).",
+	"dependencies": {
+		"geode.node-ids": ">=v1.20.0",
+		"prevter.imageplus": ">=v1.2.0"
+	},
+	"resources": {
+		"files": [
+			"resources/tomatothrow.webp",
+			"resources/splat.mp3"
+		], "sprites": [
+			"resources/testtomato.png"
+		]	
+	},
+	"tags": ["universal", "joke", "offline"],
+	"settings": {
+
+		"throw-keybind": {
+			"type": "keybind",
+			"name": "Throw Keybind",
+			"description": "Keybind for throwing the tomato.",
+			"default": ["Alt+T"],
+			"category": "universal"
+			
+		},
+
+
+		"mobile-title": {
+			"type": "title",
+			"name": "Phone Button"
+		},
+
+		"show-button": {
+			"type": "bool",
+			"name": "Show Tomato Button",
+			"description": "Shows the on-screen tomato button. Tap it once to turn tomato mode on (it gets darker), then every tap throws a tomato. Tap it again to turn it off.",
+			"default": true
+		},
+
+		"button-x": {
+			"type": "float",
+			"name": "Button X Position (%)",
+			"default": 6,
+			"min": 0,
+			"max": 100,
+			"control": { "slider": true, "input": true }
+		},
+
+		"button-y": {
+			"type": "float",
+			"name": "Button Y Position (%)",
+			"default": 50,
+			"min": 0,
+			"max": 100,
+			"control": { "slider": true, "input": true }
+		},
+
+		"button-size": {
+			"type": "float",
+			"name": "Button Size",
+			"default": 36,
+			"min": 20,
+			"max": 80,
+			"control": { "slider": true, "input": true }
+		},
+
+		"hide-in-level": {
+			"type": "bool",
+			"name": "Hide Button in Levels and Editor",
+			"description": "Hides the tomato button while you are playing a level or inside the editor. It comes back in the menus.",
+			"default": false
+		},
+
+		"hold-spam": {
+			"type": "bool",
+			"name": "Hold to Spam",
+			"description": "While tomato mode is on, holding your finger on the screen throws tomatoes non-stop.",
+			"default": true
+		},
+
+		"spam-interval": {
+			"type": "float",
+			"name": "Spam Interval (seconds)",
+			"description": "Time between tomatoes while holding.",
+			"default": 0.3,
+			"min": 0.1,
+			"max": 2,
+			"control": { "slider": true, "input": true }
+		},
+
+		"tomato-size": {
+			"type": "float",
+			"name": "Tomato Size",
+			"description": "How big the thrown tomato is. 1 = normal. Also scales custom tomato images.",
+			"default": 1,
+			"min": 0.2,
+			"max": 5,
+			"control": { "slider": true, "input": true }
+		},
+
+		"stay-time": {
+			"type": "float",
+			"name": "Stay Time (seconds)",
+			"description": "How long the tomato stays on the screen after it hits, before it starts to fade away. Default 3.",
+			"default": 3,
+			"min": 0,
+			"max": 15,
+			"control": { "slider": true, "input": true }
+		},
+
+		"fade-time": {
+			"type": "float",
+			"name": "Fade Out Time (seconds)",
+			"description": "How long the fade out takes. Use a small number to make the tomato disappear fast. Default 1.",
+			"default": 1,
+			"min": 0.05,
+			"max": 5,
+			"control": { "slider": true, "input": true }
+		},
+
+		"playsound": {
+			"type": "bool",
+			"name": "Play Splat Sound",
+			"description": "Play a splat sound when the tomato hits.",
+			"default": true
+		},
+
+		"custom-image-settings": {
+            "type": "title",
+            "name": "Custom Tomatoes"
+        },
+
+		"customimages": {
+			"type": "bool",
+			"name": "Custom Images",
+			"description": "Allows using custom images for throwing the tomatoes (requires some setup, gifs not supported)",
+			"default": false
+		},
+
+		"ctomatoimage": {
+			"type": "file",
+			"name": "Custom Tomato Image",
+			"description": "Custom tomato image!!! png recomended ",
+			"default": "",
+			"control": {
+				"dialog": "open",
+				"filters": [
+					{
+						"files": ["*.png", "*.jpg", "*.jpeg"],
+						"description": "Static images."
+					}
+					
+				]
+
+			}
+		},
+
+		"ctomatoscale": {
+			"type": "float",
+			"name": "Tomato Starting Scale",
+			"description": "Scale the tomato just in case its too big or small.",
+			"default": 1,
+			"min": 0.1,
+			"max": 2,
+			"control": {
+				"arrows": true,
+				"arrow-step": 0.1,
+				"slider": true,
+				"slider-step": 0.1,
+				"input": true
+			}
+		},
+
+		"ctomatoendingscale": {
+			"type": "float",
+			"name": "Tomato Ending Scale",
+			"description": "End scale of tomato just before it hits",
+			"default": 1,
+			"min": 0.1,
+			"max": 2,
+			"control": {
+				"arrows": true,
+				"arrow-step": 0.1,
+				"slider": true,
+				"slider-step": 0.1,
+				"input": true
+			}
+		},
+
+		"ctomatosplatimage": {
+			"type": "file",
+			"name": "Custom Tomato Splat Image (Optional)",
+			"description": "Custom tomato image to show once splat. If no image is uploaded, it will just use your tomato image. ",
+			"default": "",
+			"control": {
+				"dialog": "open",
+				"filters": [
+					{
+						"files": ["*.png", "*.jpg", "*.jpeg"],
+						"description": "Static images."
+					}
+					
+				]
+
+			}
+		},
+
+		"ctomatosplatscale": {
+			"type": "float",
+			"name": "Tomato Splat Scale",
+			"description": "Scale the splat tomato image just in case its too big or small. (or make it really big for comedic effect)",
+			"default": 1,
+			"min": 0.1,
+			"max": 2,
+			"control": {
+				"arrows": true,
+				"arrow-step": 0.1,
+				"slider": true,
+				"slider-step": 0.1,
+				"input": true
+			}
+		}
+
+
+	}
+}
