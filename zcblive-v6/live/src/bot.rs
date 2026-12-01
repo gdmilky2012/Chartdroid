@@ -363,6 +363,10 @@ pub struct Config {
     /// when switching clickpack, save the hand-changed settings as a preset
     #[serde(default = "true_value")]
     pub auto_save_preset: bool,
+    /// switching to a clickpack without a preset: go back to the normal
+    /// settings (off: keep the settings of the previous clickpack)
+    #[serde(default = "true_value")]
+    pub reset_no_preset: bool,
 }
 
 impl Config {
@@ -510,6 +514,7 @@ impl Default for Config {
             presets: Default::default(),
             auto_preset: true,
             auto_save_preset: true,
+            reset_no_preset: true,
             autosave_config: true,
             death_release_delay: death_release_delay_default(),
             death_release_delay_offset: death_release_delay_offset_default(),
@@ -628,6 +633,15 @@ pub struct Bot {
     pub clickpacks: Vec<String>,
     /// text of the search bar above the list of saved clickpacks
     pub clickpack_search: String,
+    /// clickpacks ticked in the "Delete clickpacks" list
+    pub delete_selection: std::collections::HashSet<String>,
+    /// waiting for the second tap that confirms the deletion
+    pub delete_confirm: bool,
+    /// background deletion: finished / total folders, running flag, result
+    pub delete_done: Arc<std::sync::atomic::AtomicUsize>,
+    pub delete_total: Arc<std::sync::atomic::AtomicUsize>,
+    pub delete_running: Arc<std::sync::atomic::AtomicBool>,
+    pub delete_result: Arc<Mutex<Option<(usize, usize)>>>,
     /// clickpack whose preset was already applied
     pub preset_clickpack: String,
     /// the settings of `preset_clickpack` came from a preset (no autosave then)
@@ -677,6 +691,12 @@ impl Default for Bot {
             noise_sound: None,
             clickpacks: vec![],
             clickpack_search: String::new(),
+            delete_selection: Default::default(),
+            delete_confirm: false,
+            delete_done: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            delete_total: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            delete_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            delete_result: Arc::new(Mutex::new(None)),
             preset_clickpack: String::new(),
             preset_applied: false,
             last_clickpack_reload: now,
@@ -1505,7 +1525,7 @@ impl Bot {
                     self.toasts
                         .lock()
                         .add(Toast::info(format!("Loaded Preset {} for {name}", idx + 1)));
-                } else if switched {
+                } else if switched && self.conf.reset_no_preset {
                     // no preset for this clickpack: back to the normal settings
                     let defaults = Config::default().preset_data();
                     self.conf.apply_preset_data(&defaults);
@@ -2501,8 +2521,184 @@ impl Bot {
         list
     }
 
+    /// Deletes clickpack folders (downloaded or added by hand) from disk, in
+    /// background threads (a phone is slow at deleting many small files and the
+    /// game must not freeze meanwhile).
+    fn start_delete_clickpacks(&mut self, names: &[String]) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut dirs: Vec<std::path::PathBuf> = vec![];
+        let mut invalid = 0usize;
+        for name in names {
+            // never follow a path out of the clickpacks folder
+            if name.is_empty() || name == ".." || name == "." || name.contains(&['/', '\\'][..]) {
+                invalid += 1;
+                continue;
+            }
+            if self.clickpack.name == *name {
+                self.unload_clickpack();
+                self.env.update(ClickpackEnv::None, LoadClickpackFor::All);
+            }
+            let dir = utils::data_path("clickpacks").join(name);
+            if dir.is_dir() {
+                dirs.push(dir);
+            }
+            if let Some(extra) = utils::extra_clickpacks_dir() {
+                let dir = extra.join(name);
+                if dir.is_dir() {
+                    dirs.push(dir);
+                }
+            }
+            self.conf.presets.remove(name);
+        }
+
+        self.delete_done.store(0, Ordering::SeqCst);
+        self.delete_total.store(dirs.len(), Ordering::SeqCst);
+        if dirs.is_empty() {
+            *self.delete_result.lock() = Some((0, invalid));
+            return;
+        }
+        self.delete_running.store(true, Ordering::SeqCst);
+
+        let total = dirs.len();
+        let workers = total.min(4);
+        let dirs = Arc::new(dirs);
+        let cursor = Arc::new(AtomicUsize::new(0));
+        let failed = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicUsize::new(0));
+        for _ in 0..workers {
+            let dirs = dirs.clone();
+            let cursor = cursor.clone();
+            let failed = failed.clone();
+            let finished = finished.clone();
+            let done = self.delete_done.clone();
+            let running = self.delete_running.clone();
+            let result = self.delete_result.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let i = cursor.fetch_add(1, Ordering::SeqCst);
+                    if i >= dirs.len() {
+                        break;
+                    }
+                    if let Err(e) = std::fs::remove_dir_all(&dirs[i]) {
+                        log::error!("failed to delete {:?}: {e}", dirs[i]);
+                        failed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    done.fetch_add(1, Ordering::SeqCst);
+                }
+                // the last worker reports
+                if finished.fetch_add(1, Ordering::SeqCst) + 1 == workers {
+                    let bad = failed.load(Ordering::SeqCst);
+                    *result.lock() = Some((total - bad, bad + invalid));
+                    running.store(false, Ordering::SeqCst);
+                }
+            });
+        }
+    }
+
+    /// "Delete clickpacks": tick several clickpacks and delete them at once.
+    fn show_clickpack_manager(&mut self, ui: &mut egui::Ui) {
+        use std::sync::atomic::Ordering;
+
+        // finished deleting in the background: refresh the list
+        let finished = self.delete_result.lock().take();
+        if let Some((ok, failed)) = finished {
+            if let Err(e) = self.reload_clickpacks() {
+                log::error!("failed to reload clickpacks: {e}");
+            }
+            let msg = if failed == 0 {
+                format!("Deleted {ok} clickpack(s)")
+            } else {
+                format!("Deleted {ok}, failed {failed}")
+            };
+            self.toasts.lock().add(Toast::info(msg));
+        }
+        if self.delete_running.load(Ordering::SeqCst) {
+            let done = self.delete_done.load(Ordering::SeqCst);
+            let total = self.delete_total.load(Ordering::SeqCst).max(1);
+            ui.label(format!("Deleting clickpacks… {done}/{total}"));
+            ui.add(egui::ProgressBar::new(done as f32 / total as f32));
+            ui.ctx().request_repaint();
+            return;
+        }
+        if self.clickpacks.is_empty() {
+            return;
+        }
+        // forget ticks of clickpacks that are gone
+        let existing = self.clickpacks.clone();
+        self.delete_selection.retain(|n| existing.contains(n));
+
+        egui::CollapsingHeader::new("Delete clickpacks")
+            .default_open(false)
+            .show(ui, |ui| {
+                let selected = self.delete_selection.len();
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Select all").clicked() {
+                        self.delete_selection = existing.iter().cloned().collect();
+                        self.delete_confirm = false;
+                    }
+                    if ui.button("Select none").clicked() {
+                        self.delete_selection.clear();
+                        self.delete_confirm = false;
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .id_source("delete_clickpacks_list")
+                    .max_height(170.0)
+                    .show(ui, |ui| {
+                        for name in &existing {
+                            let mut checked = self.delete_selection.contains(name);
+                            if ui.checkbox(&mut checked, name).changed() {
+                                if checked {
+                                    self.delete_selection.insert(name.clone());
+                                } else {
+                                    self.delete_selection.remove(name);
+                                }
+                                self.delete_confirm = false;
+                            }
+                        }
+                    });
+                if selected == 0 {
+                    self.delete_confirm = false;
+                    ui.add_enabled(false, egui::Button::new("Delete selected"));
+                } else if !self.delete_confirm {
+                    if ui
+                        .button(format!("Delete selected ({selected})"))
+                        .on_hover_text("Works for downloaded clickpacks and for the ones you added yourself")
+                        .clicked()
+                    {
+                        self.delete_confirm = true;
+                    }
+                } else {
+                    ui.label(format!("Delete {selected} clickpack(s) from the phone? This cannot be undone."));
+                    ui.horizontal(|ui| {
+                        if ui.button("Yes, delete").clicked() {
+                            let names: Vec<String> = self.delete_selection.drain().collect();
+                            self.delete_confirm = false;
+                            self.start_delete_clickpacks(&names);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.delete_confirm = false;
+                        }
+                    });
+                }
+            });
+    }
+
     /// Preset buttons of the loaded clickpack.
     fn show_presets(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(&mut self.conf.auto_preset, "Per-clickpack presets")
+            .on_hover_text(
+                "On: every clickpack remembers its own settings (presets).\n\
+                Off: the settings stay the same when you switch clickpack.",
+            );
+        if self.conf.auto_preset {
+            ui.checkbox(&mut self.conf.reset_no_preset, "Reset to default for clickpacks without preset")
+                .on_hover_text(
+                    "On: a clickpack that has no preset starts with the normal settings.\n\
+                    Off: it keeps the settings you customized for the previous clickpack.",
+                );
+        }
         if !self.conf.auto_preset || self.clickpack.name.is_empty() {
             return;
         }
@@ -2768,7 +2964,7 @@ impl Bot {
                     },
                 );
             }
-
+            self.show_clickpack_manager(ui);
         });
 
         if self.clickpack.num_sounds != 0 {

@@ -245,6 +245,33 @@ fn guard<R>(default: R, f: impl FnOnce() -> R) -> R {
     }
 }
 
+static UI_SKIP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static UI_PANICS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Like `guard`, but for drawing the UI: a panic while drawing only pauses the
+/// UI for a moment (about 2 seconds) and it tries again, so the menu button does
+/// not disappear until the game is restarted. After 20 panics it gives up.
+fn guard_ui(f: impl FnOnce()) {
+    use std::sync::atomic::Ordering;
+    if BROKEN.load(Ordering::Relaxed) {
+        return;
+    }
+    let skip = UI_SKIP.load(Ordering::Relaxed);
+    if skip > 0 {
+        UI_SKIP.store(skip - 1, Ordering::Relaxed);
+        return;
+    }
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+        let n = UI_PANICS.fetch_add(1, Ordering::Relaxed) + 1;
+        log::error!("panic while drawing the UI ({n}/20), see zcblive_panic.log");
+        if n >= 20 {
+            BROKEN.store(true, Ordering::Relaxed);
+        } else {
+            UI_SKIP.store(120, Ordering::Relaxed);
+        }
+    }
+}
+
 #[no_mangle]
 unsafe extern "C" fn zcblive_initialize() {
     // wait for enter key on panics
@@ -517,7 +544,7 @@ mod android_entry {
             log::info!("egui initialized ({width}x{height})");
         }
 
-        guard((), || {
+        guard_ui(|| {
             let _ = egui_gl_hook::paint(
                 width,
                 height,

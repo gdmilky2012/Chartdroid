@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <string>
 #include <thread>
@@ -32,7 +33,6 @@ using namespace geode::prelude;
 // ---------------------------------------------------------------------------
 static bool g_kbOn = false;                           // the phone keyboard is opened by this mod
 static std::function<void(enumKeyCodes)> g_capture;   // set while the list waits for a key
-static CCSprite* g_kbBtn = nullptr;
 static CCSprite* g_listBtn = nullptr;
 static bool g_inLevel = false;
 static bool g_hadDelegate = false;
@@ -40,7 +40,9 @@ static int g_touchId = -1;
 static int g_touchBtn = 0; // 1 = keyboard button, 2 = list button
 
 class KBPopup;
-static KBPopup* g_popup = nullptr;
+static WeakRef<Popup> g_popupRef; // (KBPopup is not complete yet here)
+
+static std::function<void()> g_kbChanged; // the open list refreshes its keyboard button
 
 static void applyButtons();
 static void openList();
@@ -53,9 +55,9 @@ static double nowSeconds() {
     return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
 
-static void postKey(enumKeyCodes key, KeyboardInputData::Action action) {
+static void postKey(enumKeyCodes key, KeyboardInputData::Action action, KeyboardModifier mods = KeyboardModifier::None) {
     double ts = nowSeconds();
-    KeyboardInputData data(key, action, KeyboardInputData::Native{0, 0}, ts, KeyboardModifier::None);
+    KeyboardInputData data(key, action, KeyboardInputData::Native{0, 0}, ts, mods);
     // same as Geode does for a real keyboard: first the keybind settings of the
     // mods (the event needs the key as its filter), then the game itself
     if (KeyboardInputEvent(key).send(data) != ListenerResult::Propagate) return;
@@ -65,12 +67,12 @@ static void postKey(enumKeyCodes key, KeyboardInputData::Action action) {
 }
 
 // The phone keyboard has no "key up", so a key is a short press + release.
-static void tapKey(enumKeyCodes key) {
-    postKey(key, KeyboardInputData::Action::Press);
-    std::thread([key] {
+static void tapKey(enumKeyCodes key, KeyboardModifier mods = KeyboardModifier::None) {
+    postKey(key, KeyboardInputData::Action::Press, mods);
+    std::thread([key, mods] {
         std::this_thread::sleep_for(std::chrono::milliseconds(60));
-        queueInMainThread([key] {
-            postKey(key, KeyboardInputData::Action::Release);
+        queueInMainThread([key, mods] {
+            postKey(key, KeyboardInputData::Action::Release, mods);
         });
     }).detach();
 }
@@ -98,8 +100,18 @@ static enumKeyCodes keyForChar(char c) {
     }
 }
 
+static void setKeyboard(bool on);
+
 static void handleKey(enumKeyCodes key) {
     if (key == KEY_None) return;
+    // Enter (the check mark of the phone keyboard) closes the keyboard
+    if (key == KEY_Enter) {
+        bool capturing = static_cast<bool>(g_capture);
+        g_capture = nullptr;
+        if (!capturing) tapKey(key);
+        setKeyboard(false);
+        return;
+    }
     if (g_capture) {
         auto cb = std::move(g_capture);
         g_capture = nullptr;
@@ -120,6 +132,7 @@ static void setKeyboard(bool on) {
         view->setIMEKeyboardState(on);
     }
     applyButtons();
+    if (g_kbChanged) g_kbChanged();
 }
 
 // ---------------------------------------------------------------------------
@@ -156,6 +169,198 @@ static void fitLabel(Label* label, float baseScale, float maxWidth) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// keybind overlays: an on-screen button for a keybind (shows the key, taps it)
+// ---------------------------------------------------------------------------
+struct OverlayDef {
+    std::string modID;
+    std::string key;
+    float x = 0.f;
+    float y = 0.f;
+};
+
+struct OverlayNode {
+    OverlayDef def;
+    CCNode* node = nullptr;
+    NineSlice* border = nullptr;
+    NineSlice* inner = nullptr;
+    Label* label = nullptr;
+    std::string text;
+};
+
+static constexpr float OV_SIZE = 40.f;
+static std::vector<OverlayNode> g_ovs;
+static bool g_ovLoaded = false;
+static int g_ovTouchId = -1;
+static int g_ovIndex = -1;
+static bool g_ovDragging = false;
+static CCPoint g_ovDragStart;
+static CCPoint g_ovPosStart;
+
+// colors of the icon of this mod
+static constexpr ccColor3B OV_BORDER = {120, 200, 255};
+static constexpr ccColor3B OV_BG = {24, 28, 44};
+static constexpr ccColor3B OV_TEXT = {235, 238, 245};
+
+static std::string overlayText(OverlayDef const& def) {
+    auto mod = Loader::get()->getLoadedMod(def.modID);
+    if (!mod) return "?";
+    auto binds = mod->getSettingValue<std::vector<Keybind>>(def.key);
+    return binds.empty() ? "None" : binds[0].toString();
+}
+
+static void saveOverlays() {
+    std::string out;
+    for (auto const& o : g_ovs) {
+        out += o.def.modID + "\t" + o.def.key + "\t" + std::to_string(o.def.x) + "\t" +
+               std::to_string(o.def.y) + "\n";
+    }
+    Mod::get()->setSavedValue<std::string>("overlays", out);
+}
+
+static void setOverlayText(OverlayNode& o, std::string const& text) {
+    o.text = text;
+    o.label->setText(text);
+    fitLabel(o.label, 0.55f, OV_SIZE - 10.f);
+}
+
+static void createOverlay(OverlayDef const& def) {
+    OverlayNode o;
+    o.def = def;
+    o.node = CCNode::create();
+    o.node->setContentSize({OV_SIZE, OV_SIZE});
+    o.node->setAnchorPoint({0.5f, 0.5f});
+    CCPoint center = {OV_SIZE / 2.f, OV_SIZE / 2.f};
+
+    o.border = NineSlice::create("square02b_001.png");
+    o.border->setAnchorPoint({0.5f, 0.5f});
+    o.border->setContentSize({OV_SIZE, OV_SIZE});
+    o.border->setColor(OV_BORDER);
+    o.border->setPosition(center);
+    o.node->addChild(o.border);
+
+    o.inner = NineSlice::create("square02b_001.png");
+    o.inner->setAnchorPoint({0.5f, 0.5f});
+    o.inner->setContentSize({OV_SIZE - 5.f, OV_SIZE - 5.f});
+    o.inner->setColor(OV_BG);
+    o.inner->setPosition(center);
+    o.node->addChild(o.inner);
+
+    o.label = Label::create("", "bigFont.fnt");
+    o.label->setColor(OV_TEXT);
+    o.label->setPosition(center);
+    o.node->addChild(o.label);
+    setOverlayText(o, overlayText(def));
+
+    OverlayManager::get()->addChild(o.node);
+    o.node->setZOrder(99);
+    g_ovs.push_back(o);
+}
+
+static void refreshOverlays() {
+    auto mod = Mod::get();
+    bool show = mod->getSettingValue<bool>("show-button") &&
+                !(g_inLevel && mod->getSettingValue<bool>("hide-in-level"));
+    auto win = CCDirector::sharedDirector()->getWinSize();
+    float size = static_cast<float>(mod->getSettingValue<double>("button-size"));
+    float scale = size / OV_SIZE;
+    auto opacity = static_cast<GLubyte>(
+        std::clamp(mod->getSettingValue<double>("button-opacity"), 10.0, 100.0) * 2.55);
+    for (size_t i = 0; i < g_ovs.size(); i++) {
+        auto& o = g_ovs[i];
+        o.def.x = std::clamp(o.def.x, size * 0.5f, std::max(size * 0.5f, win.width - size * 0.5f));
+        o.def.y = std::clamp(o.def.y, size * 0.5f, std::max(size * 0.5f, win.height - size * 0.5f));
+        o.node->setVisible(show);
+        o.node->setScale(scale);
+        o.node->setPosition({o.def.x, o.def.y});
+        GLubyte op = (g_ovTouchId != -1 && g_ovIndex == static_cast<int>(i)) ? 255 : opacity;
+        o.border->setOpacity(op);
+        o.inner->setOpacity(op);
+        auto text = overlayText(o.def);
+        if (text != o.text) setOverlayText(o, text);
+    }
+}
+
+static void loadOverlays() {
+    if (g_ovLoaded) return;
+    g_ovLoaded = true;
+    auto data = Mod::get()->getSavedValue<std::string>("overlays");
+    size_t pos = 0;
+    while (pos < data.size()) {
+        size_t end = data.find('\n', pos);
+        if (end == std::string::npos) end = data.size();
+        std::string line = data.substr(pos, end - pos);
+        pos = end + 1;
+
+        std::vector<std::string> parts;
+        size_t p = 0;
+        while (true) {
+            size_t t = line.find('\t', p);
+            if (t == std::string::npos) {
+                parts.push_back(line.substr(p));
+                break;
+            }
+            parts.push_back(line.substr(p, t - p));
+            p = t + 1;
+        }
+        if (parts.size() != 4 || parts[0].empty() || parts[1].empty()) continue;
+        OverlayDef def;
+        def.modID = parts[0];
+        def.key = parts[1];
+        def.x = std::strtof(parts[2].c_str(), nullptr);
+        def.y = std::strtof(parts[3].c_str(), nullptr);
+        createOverlay(def);
+    }
+    refreshOverlays();
+}
+
+static int overlayIndex(std::string const& modID, std::string const& key) {
+    for (size_t i = 0; i < g_ovs.size(); i++) {
+        if (g_ovs[i].def.modID == modID && g_ovs[i].def.key == key) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+static void addOverlay(std::string const& modID, std::string const& key) {
+    if (overlayIndex(modID, key) >= 0) return;
+    auto win = CCDirector::sharedDirector()->getWinSize();
+    OverlayDef def;
+    def.modID = modID;
+    def.key = key;
+    float n = static_cast<float>(g_ovs.size() % 6);
+    def.x = win.width * 0.5f + (n - 2.5f) * 50.f;
+    def.y = win.height * 0.62f;
+    createOverlay(def);
+    saveOverlays();
+    refreshOverlays();
+}
+
+static void removeOverlay(int index) {
+    if (index < 0 || index >= static_cast<int>(g_ovs.size())) return;
+    g_ovs[index].node->removeFromParent();
+    g_ovs.erase(g_ovs.begin() + index);
+    saveOverlays();
+}
+
+static int overlayAt(CCTouch* touch) {
+    for (int i = static_cast<int>(g_ovs.size()) - 1; i >= 0; i--) {
+        auto& o = g_ovs[i];
+        if (!o.node->isVisible() || !o.node->getParent()) continue;
+        auto local = o.node->getParent()->convertToNodeSpace(touch->getLocation());
+        float radius = OV_SIZE * o.node->getScale() / 2.f + 4.f;
+        if (ccpDistance(local, o.node->getPosition()) <= radius) return i;
+    }
+    return -1;
+}
+
+static void pressOverlay(int index) {
+    if (index < 0 || index >= static_cast<int>(g_ovs.size())) return;
+    auto mod = Loader::get()->getLoadedMod(g_ovs[index].def.modID);
+    if (!mod) return;
+    auto binds = mod->getSettingValue<std::vector<Keybind>>(g_ovs[index].def.key);
+    if (!binds.empty()) tapKey(binds[0].key, binds[0].modifiers);
+}
+
 class KBPopup : public Popup {
 protected:
     struct Entry {
@@ -169,26 +374,27 @@ protected:
     std::string m_tab; // empty = all mods
     Label* m_status = nullptr;
     ScrollLayer* m_scroll = nullptr;
-    ScrollLayer* m_tabs = nullptr;
-    Label* m_resetLabel = nullptr;
+    CCNode* m_tabNode = nullptr;
+    CCNode* m_kbNode = nullptr;
+    size_t m_page = 0;
 
     static constexpr float W = 390.f;
-    static constexpr float H = 150.f;
+    static constexpr float H = 178.f;
     static constexpr float ROW = 44.f;
 
     ~KBPopup() {
         g_capture = nullptr;
-        if (g_popup == this) g_popup = nullptr;
+        g_kbChanged = nullptr;
     }
 
     void setStatus(std::string const& text) {
         m_status->setText(text);
-        fitLabel(m_status, 0.35f, 280.f);
+        fitLabel(m_status, 0.32f, 175.f);
     }
 
     void startEdit(size_t i) {
         if (i >= m_entries.size()) return;
-        setStatus(fmt::format("Press a key for: {} (Backspace = clear)", m_entries[i].title));
+        setStatus(fmt::format("Press a key: {}", m_entries[i].title));
         g_capture = [this, i](enumKeyCodes key) { this->applyKey(i, key); };
         if (!g_kbOn) setKeyboard(true);
     }
@@ -206,6 +412,28 @@ protected:
                                 : fmt::format("Saved: {} = {}", e.title, binds[0].toString()));
     }
 
+    void toggleOverlay(size_t i) {
+        if (i >= m_entries.size()) return;
+        g_capture = nullptr;
+        auto& e = m_entries[i];
+        std::string id = std::string(e.mod->getID());
+        int idx = overlayIndex(id, e.key);
+        if (idx >= 0) {
+            removeOverlay(idx);
+            setStatus(fmt::format("Overlay removed: {}", e.title));
+        } else {
+            addOverlay(id, e.key);
+            setStatus("Overlay added: drag it anywhere");
+        }
+        // the button changes (Overlay / Remove): rebuild the rows, same scroll place
+        queueInMainThread([self = Ref<Popup>(this)] {
+            auto popup = static_cast<KBPopup*>(self.data());
+            float y = popup->m_scroll->m_contentLayer->getPositionY();
+            popup->buildRows();
+            popup->m_scroll->m_contentLayer->setPositionY(y);
+        });
+    }
+
     void clearKey(size_t i) {
         if (i >= m_entries.size()) return;
         g_capture = nullptr;
@@ -219,7 +447,7 @@ protected:
         auto& e = m_entries[i];
         if (!e.value) return;
         e.value->setText(bindText(e.mod, e.key));
-        fitLabel(e.value, 0.38f, 92.f);
+        fitLabel(e.value, 0.38f, 68.f);
     }
 
     bool inTab(Entry const& e) const {
@@ -244,8 +472,8 @@ protected:
             "Reset keybinds",
             fmt::format("Reset {} to their default?", what),
             "Cancel", "Reset",
-            [self = Ref<KBPopup>(this)](FLAlertLayer*, bool btn2) {
-                if (btn2) self->resetScope();
+            [self = Ref<Popup>(this)](FLAlertLayer*, bool btn2) {
+                if (btn2) static_cast<KBPopup*>(self.data())->resetScope();
             }
         );
     }
@@ -254,15 +482,41 @@ protected:
         g_capture = nullptr;
         m_tab = std::move(tab);
         // the tab button that was tapped is rebuilt, so do it a moment later
-        queueInMainThread([self = Ref<KBPopup>(this)] {
-            self->buildTabs();
-            self->buildRows();
+        queueInMainThread([self = Ref<Popup>(this)] {
+            auto popup = static_cast<KBPopup*>(self.data());
+            popup->buildTabs();
+            popup->buildRows();
         });
     }
 
+    void tabStep(int d) {
+        g_capture = nullptr;
+        if (d < 0 && m_page > 0) m_page--;
+        else if (d > 0) m_page++;
+        queueInMainThread([self = Ref<Popup>(this)] { static_cast<KBPopup*>(self.data())->buildTabs(); });
+    }
+
+    // One tab: a bar of the wanted width with the mod name in it.
+    Button* makeTab(std::string const& name, float width, bool selected) {
+        constexpr float TH = 26.f;
+        auto bar = NineSlice::create("square02b_001.png");
+        bar->setContentSize({width, TH});
+        bar->setColor(selected ? ccColor3B{60, 200, 70} : ccColor3B{70, 72, 84});
+        auto label = Label::create(name, "goldFont.fnt");
+        fitLabel(label, 0.45f, width - 12.f);
+        label->setPosition({width / 2.f, TH / 2.f});
+        bar->addChild(label);
+        auto btn = Button::createWithNode(bar, [this, name](Button*) {
+            this->selectTab(name == "All" ? std::string() : name);
+        });
+        btn->setScaleMultiplier(1.03f);
+        return btn;
+    }
+
+    // The tabs are shown a page at a time (as many as fit, stretched to fill the
+    // whole row); the arrows at both ends go to the previous / next page.
     void buildTabs() {
-        auto content = m_tabs->m_contentLayer;
-        content->removeAllChildren();
+        m_tabNode->removeAllChildren();
 
         std::vector<std::string> names;
         for (auto const& e : m_entries) {
@@ -271,22 +525,79 @@ protected:
         std::sort(names.begin(), names.end());
         names.insert(names.begin(), "All");
 
-        constexpr float TH = 30.f;
-        float x = 4.f;
-        std::vector<std::pair<Button*, float>> placed;
-        for (auto const& name : names) {
-            bool selected = name == "All" ? m_tab.empty() : name == m_tab;
-            auto spr = ButtonSprite::create(name.c_str(), "goldFont.fnt",
-                                            selected ? "GJ_button_01.png" : "GJ_button_04.png", 0.6f);
-            auto btn = Button::createWithNode(spr, [this, name](Button*) {
-                this->selectTab(name == "All" ? std::string() : name);
-            });
-            float w = btn->getContentSize().width;
-            btn->setPosition({x + w / 2.f, TH / 2.f});
-            content->addChild(btn);
-            x += w + 6.f;
+        constexpr float GAP = 8.f;
+        constexpr float ARROW = 30.f;
+        constexpr float MAXTAB = 130.f;
+        float rowW = W - 2.f * (ARROW + GAP); // room between the two arrows
+
+        // natural width of every tab
+        std::vector<float> natural;
+        for (auto const& n : names) {
+            auto probe = Label::create(n, "goldFont.fnt");
+            natural.push_back(std::clamp(probe->getContentSize().width * 0.45f + 18.f, 44.f, MAXTAB));
         }
-        content->setContentSize({std::max(W, x), TH});
+        // split into pages
+        std::vector<std::pair<size_t, size_t>> pages; // [first, end)
+        for (size_t k = 0; k < names.size();) {
+            size_t first = k;
+            float used = 0.f;
+            while (k < names.size()) {
+                float need = used + natural[k] + (k > first ? GAP : 0.f);
+                if (need > rowW && k > first) break;
+                used = need;
+                k++;
+            }
+            pages.push_back({first, k});
+        }
+        if (m_page >= pages.size()) m_page = pages.size() - 1;
+        auto [first, end] = pages[m_page];
+
+        // stretch the tabs of this page over the whole row
+        float sum = 0.f;
+        for (size_t k = first; k < end; k++) sum += natural[k];
+        size_t n = end - first;
+        float extra = (rowW - sum - GAP * static_cast<float>(n - 1)) / static_cast<float>(n);
+        float x = -rowW / 2.f;
+        for (size_t k = first; k < end; k++) {
+            float w = std::min(natural[k] + std::max(0.f, extra), rowW);
+            bool selected = names[k] == "All" ? m_tab.empty() : names[k] == m_tab;
+            auto btn = makeTab(names[k], w, selected);
+            btn->setPosition({x + w / 2.f, 0.f});
+            m_tabNode->addChild(btn);
+            x += w + GAP;
+        }
+
+        if (m_page > 0) {
+            auto l = Button::createWithNode(
+                ButtonSprite::create("<", "goldFont.fnt", "GJ_button_06.png", 0.5f),
+                [this](Button*) { this->tabStep(-1); });
+            l->setScaleMultiplier(1.04f);
+            l->setPosition({-W / 2.f + ARROW / 2.f, 0.f});
+            m_tabNode->addChild(l);
+        }
+        if (m_page + 1 < pages.size()) {
+            auto r = Button::createWithNode(
+                ButtonSprite::create(">", "goldFont.fnt", "GJ_button_06.png", 0.5f),
+                [this](Button*) { this->tabStep(1); });
+            r->setScaleMultiplier(1.04f);
+            r->setPosition({W / 2.f - ARROW / 2.f, 0.f});
+            m_tabNode->addChild(r);
+        }
+    }
+
+    // button that turns the phone keyboard on/off (green = on)
+    void buildKbButton() {
+        if (m_kbNode) m_kbNode->removeFromParent();
+        auto spr = ButtonSprite::create(g_kbOn ? "Keyboard: ON" : "Keyboard: OFF", "goldFont.fnt",
+                                        g_kbOn ? "GJ_button_01.png" : "GJ_button_06.png", 0.5f);
+        auto btn = Button::createWithNode(spr, [this](Button*) {
+            g_capture = nullptr;
+            setKeyboard(!g_kbOn);
+            queueInMainThread([self = Ref<Popup>(this)] { static_cast<KBPopup*>(self.data())->buildKbButton(); });
+        });
+        btn->setScaleMultiplier(1.04f);
+        m_kbNode = btn;
+        m_mainLayer->addChildAtPosition(btn, Anchor::Bottom, ccp(-148.f, 24.f));
     }
 
     void buildRows() {
@@ -317,45 +628,52 @@ protected:
             modName->setColor({160, 170, 190});
             modName->setAnchorPoint({0.f, 0.5f});
             modName->setPosition({8.f, y + 10.f});
-            fitLabel(modName, 0.28f, 190.f);
+            fitLabel(modName, 0.28f, 155.f);
             content->addChild(modName);
 
             auto title = Label::create(e.title, "bigFont.fnt");
             title->setAnchorPoint({0.f, 0.5f});
             title->setPosition({8.f, y - 7.f});
-            fitLabel(title, 0.4f, 190.f);
+            fitLabel(title, 0.4f, 155.f);
             content->addChild(title);
 
             e.value = Label::create(bindText(e.mod, e.key), "bigFont.fnt");
             e.value->setColor({255, 220, 90});
             e.value->setAnchorPoint({0.f, 0.5f});
-            e.value->setPosition({205.f, y});
-            fitLabel(e.value, 0.38f, 92.f);
+            e.value->setPosition({168.f, y});
+            fitLabel(e.value, 0.38f, 62.f);
             content->addChild(e.value);
 
             auto editBtn = Button::createWithNode(
                 ButtonSprite::create("Edit", "goldFont.fnt", "GJ_button_01.png", 0.6f),
                 [this, i](Button*) { this->startEdit(i); }
             );
-            editBtn->setPosition({318.f, y});
+            bool hasOverlay = overlayIndex(std::string(e.mod->getID()), e.key) >= 0;
+            auto overlayBtn = Button::createWithNode(
+                ButtonSprite::create(hasOverlay ? "Remove" : "Overlay", "goldFont.fnt",
+                                     hasOverlay ? "GJ_button_04.png" : "GJ_button_02.png", 0.45f),
+                [this, i](Button*) { this->toggleOverlay(i); }
+            );
+            overlayBtn->setScaleMultiplier(1.04f);
+            overlayBtn->setPosition({260.f, y});
+            content->addChild(overlayBtn);
+
+            editBtn->setPosition({328.f, y});
             content->addChild(editBtn);
 
             auto clearBtn = Button::createWithNode(
                 ButtonSprite::create("X", "goldFont.fnt", "GJ_button_06.png", 0.6f),
                 [this, i](Button*) { this->clearKey(i); }
             );
-            clearBtn->setPosition({364.f, y});
+            clearBtn->setPosition({369.f, y});
             content->addChild(clearBtn);
         }
         m_scroll->scrollToTop();
 
-        if (m_resetLabel) {
-            m_resetLabel->setText(m_tab.empty() ? "Reset All" : "Reset Mod");
-        }
     }
 
     bool init() {
-        if (!Popup::init(440.f, 270.f)) return false;
+        if (!Popup::init(440.f, 290.f)) return false;
         this->setTitle("Keyboard Keybind");
 
         for (auto mod : Loader::get()->getAllMods()) {
@@ -368,8 +686,10 @@ protected:
         }
 
         // tabs: All + one per mod
-        m_tabs = ScrollLayer::create(CCSize(W, 30.f), true, false);
-        m_mainLayer->addChildAtPosition(m_tabs, Anchor::Center, ccp(0.f, 88.f));
+        m_tabNode = CCNode::create();
+        // zero size: the children are placed around the center of this node
+        m_tabNode->setContentSize({0.f, 0.f});
+        m_mainLayer->addChildAtPosition(m_tabNode, Anchor::Center, ccp(0.f, 99.f));
 
         // list
         auto bg = NineSlice::create("square02b_001.png");
@@ -380,15 +700,22 @@ protected:
         m_scroll = ScrollLayer::create(CCSize(W, H));
         m_mainLayer->addChildAtPosition(m_scroll, Anchor::Center, ccp(0.f, -10.f));
 
-        // bottom: status + reset button
-        m_status = Label::create("Tap Edit, then press a key on the phone keyboard", "bigFont.fnt");
-        fitLabel(m_status, 0.35f, 280.f);
-        m_mainLayer->addChildAtPosition(m_status, Anchor::Bottom, ccp(-55.f, 14.f));
+        // bottom row: keyboard button, hint, reset
+        m_status = Label::create("Tap Edit, then press a key", "bigFont.fnt");
+        fitLabel(m_status, 0.32f, 175.f);
+        m_mainLayer->addChildAtPosition(m_status, Anchor::Bottom, ccp(8.f, 24.f));
 
-        auto resetSpr = ButtonSprite::create("Reset All", "goldFont.fnt", "GJ_button_06.png", 0.6f);
-        auto resetBtn = Button::createWithNode(resetSpr, [this](Button*) { this->askReset(); });
-        m_mainLayer->addChildAtPosition(resetBtn, Anchor::BottomRight, ccp(-55.f, 16.f));
-        m_resetLabel = nullptr; // the button text is fixed, the question tells what is reset
+        auto resetBtn = Button::createWithNode(
+            ButtonSprite::create("Reset All", "goldFont.fnt", "GJ_button_06.png", 0.5f),
+            [this](Button*) { this->askReset(); });
+        resetBtn->setScaleMultiplier(1.04f);
+        m_mainLayer->addChildAtPosition(resetBtn, Anchor::Bottom, ccp(158.f, 24.f));
+        this->buildKbButton();
+        g_kbChanged = [self = WeakRef<Popup>(this)] {
+            queueInMainThread([self] {
+                if (auto popup = self.lock()) static_cast<KBPopup*>(popup.data())->buildKbButton();
+            });
+        };
 
         this->buildTabs();
         this->buildRows();
@@ -396,6 +723,10 @@ protected:
     }
 
 public:
+    void closeList() {
+        this->onClose(nullptr);
+    }
+
     static KBPopup* create() {
         auto ret = new KBPopup();
         if (ret->init()) {
@@ -408,9 +739,15 @@ public:
 };
 
 static void openList() {
-    if (g_popup) return;
+    if (auto open = g_popupRef.lock()) {
+        if (open->getParent()) {
+            // tapping the button again closes the list
+            static_cast<KBPopup*>(open.data())->closeList();
+            return;
+        }
+    }
     if (auto popup = KBPopup::create()) {
-        g_popup = popup;
+        g_popupRef = WeakRef<Popup>(popup);
         popup->show();
     }
 }
@@ -427,18 +764,15 @@ static CCPoint g_dragStart;
 static CCPoint g_posStart;
 
 static void applyButtons() {
-    if (!g_kbBtn || !g_listBtn) return;
+    if (!g_listBtn) return;
     auto mod = Mod::get();
     bool show = mod->getSettingValue<bool>("show-button") &&
                 !(g_inLevel && mod->getSettingValue<bool>("hide-in-level"));
-    g_kbBtn->setVisible(show);
     g_listBtn->setVisible(show);
 
     auto win = CCDirector::sharedDirector()->getWinSize();
     float size = static_cast<float>(mod->getSettingValue<double>("button-size"));
-    float scale = size / std::max(1.f, g_kbBtn->getContentSize().width);
-    g_kbBtn->setScale(scale);
-    g_listBtn->setScale(scale);
+    g_listBtn->setScale(size / std::max(1.f, g_listBtn->getContentSize().width));
 
     if (!g_hasMainPos) {
         g_hasMainPos = true;
@@ -452,13 +786,12 @@ static void applyButtons() {
     g_mainPos.x = std::clamp(g_mainPos.x, size * 0.5f, std::max(size * 0.5f, win.width - size * 0.5f));
     g_mainPos.y = std::clamp(g_mainPos.y, size * 0.5f, std::max(size * 0.5f, win.height - size * 0.5f));
     g_listBtn->setPosition(g_mainPos);
-    g_kbBtn->setPosition({win.width - size * 0.75f, win.height - size * 1.1f});
 
     auto opacity = static_cast<GLubyte>(
         std::clamp(mod->getSettingValue<double>("button-opacity"), 10.0, 100.0) * 2.55);
-    g_kbBtn->setOpacity(g_touchBtn == 1 && g_touchId != -1 ? 255 : opacity);
     g_listBtn->setOpacity(g_touchBtn == 2 && g_touchId != -1 ? 255 : opacity);
-    g_kbBtn->setColor(g_kbOn ? ccColor3B{90, 255, 120} : ccColor3B{255, 255, 255});
+    // green while the phone keyboard is on
+    g_listBtn->setColor(g_kbOn ? ccColor3B{90, 255, 120} : ccColor3B{255, 255, 255});
 }
 
 static void saveMainPos() {
@@ -468,29 +801,21 @@ static void saveMainPos() {
 }
 
 static int buttonAt(CCTouch* touch) {
-    for (int id = 2; id >= 1; id--) {
-        auto btn = id == 1 ? g_kbBtn : g_listBtn;
-        if (!btn || !btn->isVisible() || !btn->getParent()) continue;
-        auto local = btn->getParent()->convertToNodeSpace(touch->getLocation());
-        float radius = btn->getContentSize().width * btn->getScale() / 2.f + 6.f;
-        if (ccpDistance(local, btn->getPosition()) <= radius) return id == 1 ? 1 : 2;
-    }
-    return 0;
+    if (!g_listBtn || !g_listBtn->isVisible() || !g_listBtn->getParent()) return 0;
+    auto local = g_listBtn->getParent()->convertToNodeSpace(touch->getLocation());
+    float radius = g_listBtn->getContentSize().width * g_listBtn->getScale() / 2.f + 6.f;
+    return ccpDistance(local, g_listBtn->getPosition()) <= radius ? 2 : 0;
 }
 
 $on_game(Loaded) {
-    g_kbBtn = CCSprite::create("kbd-button.png"_spr);
     g_listBtn = CCSprite::create("list-button.png"_spr);
-    if (!g_kbBtn || !g_listBtn) {
-        log::error("failed to load the button images");
-        g_kbBtn = nullptr;
-        g_listBtn = nullptr;
+    if (!g_listBtn) {
+        log::error("failed to load the button image");
         return;
     }
-    OverlayManager::get()->addChild(g_kbBtn);
     OverlayManager::get()->addChild(g_listBtn);
-    g_kbBtn->setZOrder(100);
     g_listBtn->setZOrder(100);
+    loadOverlays();
     applyButtons();
 
     auto mod = Mod::get();
@@ -546,7 +871,7 @@ class $modify(KKScheduler, CCScheduler) {
         CCScheduler::update(dt);
 
         static int frames = 0;
-        if (++frames % 6 != 0 || !g_kbBtn) return;
+        if (++frames % 6 != 0 || !g_listBtn) return;
 
         bool inLevel = PlayLayer::get() != nullptr || LevelEditorLayer::get() != nullptr;
         bool changed = inLevel != g_inLevel;
@@ -561,14 +886,88 @@ class $modify(KKScheduler, CCScheduler) {
         g_hadDelegate = hasDelegate;
 
         if (changed) applyButtons();
+        refreshOverlays();
+    }
+};
+
+// Overlay buttons are in front of everything, also of the menus of other mods:
+// they get the touches FIRST (the main button below gets them last).
+class $modify(KKTouchOverlays, CCTouchDispatcher) {
+    static void onModify(auto& self) {
+        (void)self.setHookPriority("cocos2d::CCTouchDispatcher::touches", Priority::First);
+    }
+
+    void touches(CCSet* set, CCEvent* event, unsigned int type) {
+        // type: 0 = began, 1 = moved, 2 = ended, 3 = cancelled
+        if (set && (!g_ovs.empty() || g_ovTouchId != -1)) {
+            std::vector<CCTouch*> consumed;
+            for (CCSetIterator it = set->begin(); it != set->end(); ++it) {
+                auto touch = static_cast<CCTouch*>(*it);
+                if (!touch) continue;
+
+                // overlay buttons: drag to move, tap to press the keybind
+                if (type == 0 && g_ovTouchId == -1 ) {
+                    int oi = overlayAt(touch);
+                    if (oi >= 0) {
+                        g_ovTouchId = touch->getID();
+                        g_ovIndex = oi;
+                        g_ovDragging = false;
+                        g_ovDragStart = touch->getLocation();
+                        g_ovPosStart = ccp(g_ovs[oi].def.x, g_ovs[oi].def.y);
+                        consumed.push_back(touch);
+                        refreshOverlays();
+                        continue;
+                    }
+                } else if (g_ovTouchId != -1 && touch->getID() == g_ovTouchId) {
+                    consumed.push_back(touch);
+                    bool valid = g_ovIndex >= 0 && g_ovIndex < static_cast<int>(g_ovs.size());
+                    if (type == 1) {
+                        auto loc = touch->getLocation();
+                        if (!g_ovDragging && ccpDistance(loc, g_ovDragStart) > 10.f) g_ovDragging = true;
+                        if (g_ovDragging && valid) {
+                            auto pos = g_ovPosStart + (loc - g_ovDragStart);
+                            g_ovs[g_ovIndex].def.x = pos.x;
+                            g_ovs[g_ovIndex].def.y = pos.y;
+                            refreshOverlays();
+                        }
+                    } else {
+                        int index = g_ovIndex;
+                        bool tap = type == 2 && !g_ovDragging;
+                        bool moved = g_ovDragging;
+                        g_ovTouchId = -1;
+                        g_ovIndex = -1;
+                        g_ovDragging = false;
+                        refreshOverlays();
+                        if (moved) saveOverlays();
+                        if (tap) pressOverlay(index);
+                    }
+                    continue;
+                }
+
+            }
+            for (auto touch : consumed) {
+                set->removeObject(touch);
+            }
+            if (!consumed.empty() && set->count() == 0) {
+                return;
+            }
+        }
+        CCTouchDispatcher::touches(set, event, type);
     }
 };
 
 // touches on the floating buttons must not reach the game
 class $modify(KKTouchDispatcher, CCTouchDispatcher) {
+    // Run after the hooks of the other mods: menus of other mods (Eclipse, ZCB Live,
+    // ...) take their touches first, so a tap on their menu never reaches the
+    // button of this mod that is hidden behind it.
+    static void onModify(auto& self) {
+        (void)self.setHookPriority("cocos2d::CCTouchDispatcher::touches", Priority::Late);
+    }
+
     void touches(CCSet* set, CCEvent* event, unsigned int type) {
         // type: 0 = began, 1 = moved, 2 = ended, 3 = cancelled
-        if (set && g_kbBtn && g_kbBtn->isVisible()) {
+        if (set && g_listBtn && g_listBtn->isVisible()) {
             std::vector<CCTouch*> consumed;
             for (CCSetIterator it = set->begin(); it != set->end(); ++it) {
                 auto touch = static_cast<CCTouch*>(*it);
@@ -607,8 +1006,7 @@ class $modify(KKTouchDispatcher, CCTouchDispatcher) {
                         applyButtons();
                         if (wasDragging) saveMainPos();
                         if (released) {
-                            if (btn == 1) setKeyboard(!g_kbOn);
-                            else openList();
+                            if (btn == 2) openList();
                         }
                     }
                 }
